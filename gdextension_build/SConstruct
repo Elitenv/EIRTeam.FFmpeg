@@ -7,6 +7,10 @@ import ffmpeg_download
 import glsl_builders
 import methods
 
+# BmsGodot engine bump: godot-cpp selects its generated API by explicit version.
+if "api_version" not in ARGUMENTS:
+    ARGUMENTS["api_version"] = "4.8"
+
 # For the reference:
 # - CCFLAGS are compilation flags shared between C and C++
 # - CFLAGS are for C-specific compilation flags

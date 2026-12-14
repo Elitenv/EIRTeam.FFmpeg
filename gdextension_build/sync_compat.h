@@ -38,7 +38,8 @@
 #include <godot_cpp/classes/semaphore.hpp>
 
 namespace core_bind {
-using Mutex = godot::Mutex;
+// Godot 4.8 moved the CoreBind Mutex wrapper into godot::CoreBind.
+using Mutex = godot::CoreBind::Mutex;
 using Semaphore = godot::Semaphore;
 }; //namespace core_bind
 

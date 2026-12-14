@@ -42,7 +42,7 @@
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/mutex.hpp>
 #include <godot_cpp/classes/os.hpp>
-#include <godot_cpp/core/mutex_lock.hpp>
+// Godot 4.8 removed godot_cpp/core/mutex_lock.hpp; this file did not use MutexLock.
 #include <godot_cpp/godot.hpp>
 #include <godot_cpp/templates/list.hpp>
 

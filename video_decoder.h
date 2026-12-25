@@ -64,6 +64,7 @@ extern "C" {
 #include "libswscale/swscale.h"
 }
 
+#include <atomic>
 #include <thread>
 
 String ffmpeg_get_error_message(int p_error_code);
@@ -123,6 +124,7 @@ public:
 		ANY = INT_MAX,
 	};
 	enum DecoderState {
+		PREPARING,
 		READY,
 		RUNNING,
 		FAULTED,
@@ -131,14 +133,21 @@ public:
 	};
 
 private:
-	FFmpegFrameFormat frame_format;
+	FFmpegFrameFormat frame_format = FFmpegFrameFormat::RGBA8;
 	Vector<Ref<DecodedAudioFrame>> decoded_audio_frames;
 
 	Ref<core_bind::Mutex> audio_buffer_mutex;
 
 	SwsContext *sws_context = nullptr;
 	SwrContext *swr_context = nullptr;
-	DecoderState decoder_state = DecoderState::READY;
+	std::atomic<int> decoder_state{ DecoderState::READY };
+	std::atomic<double> cached_duration{ 0.0 };
+	std::atomic<int> cached_width{ 0 };
+	std::atomic<int> cached_height{ 0 };
+	std::atomic<int> cached_audio_mix_rate{ 0 };
+	std::atomic<int> cached_audio_channels{ 0 };
+	std::atomic<int> cached_frame_format{ FFmpegFrameFormat::RGBA8 };
+	bool has_rendering_device = false;
 	mutable CommandQueueMT decoder_commands;
 	AVStream *video_stream = nullptr;
 	AVStream *audio_stream = nullptr;
@@ -213,6 +222,9 @@ public:
 	};
 	void seek(double p_time, bool p_wait = false);
 	void start_decoding();
+	void request_abort();
+	static void retire(Ref<VideoDecoder> p_decoder);
+	static void shutdown_retire_thread();
 	Vector<AvailableDecoderInfo> get_available_video_decoders(const AVInputFormat *p_format, AVCodecID p_codec_id, BitField<HardwareVideoDecoder> p_target_decoders);
 	void return_frames(Vector<Ref<DecodedFrame>> p_frames);
 	void return_frame(Ref<DecodedFrame> p_frame);
@@ -225,7 +237,7 @@ public:
 	Vector2i get_size() const;
 	int get_audio_mix_rate() const;
 	int get_audio_channel_count() const;
-	FFmpegFrameFormat get_frame_format() const { return frame_format; }
+	FFmpegFrameFormat get_frame_format() const { return static_cast<FFmpegFrameFormat>(cached_frame_format.load(std::memory_order_acquire)); }
 
 	VideoDecoder(Ref<FileAccess> p_file);
 	~VideoDecoder();

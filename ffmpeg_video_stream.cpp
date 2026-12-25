@@ -137,7 +137,18 @@ const char *const upd_str = "update_internal";
 void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
 	ZoneScopedN("update_internal");
 
-	if (paused || !playing) {
+	if (paused || !playing || !decoder.is_valid()) {
+		return;
+	}
+	const VideoDecoder::DecoderState dec_state = decoder->get_decoder_state();
+	if (dec_state == VideoDecoder::DecoderState::PREPARING) {
+		// P0-2: Wait asynchronously for background open without advancing playback_position
+		buffering = true;
+		return;
+	}
+	if (dec_state == VideoDecoder::DecoderState::FAULTED) {
+		playing = false;
+		buffering = false;
 		return;
 	}
 	uint64_t pt0 = prof_enabled ? Time::get_singleton()->get_ticks_usec() : 0;
@@ -216,7 +227,7 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
 	uint64_t pt2 = prof_enabled ? Time::get_singleton()->get_ticks_usec() : 0;
 #ifndef FFMPEG_MT_GPU_UPLOAD
 	if (got_new_frame) {
-		// YUV conversion
+		// YUV conversion (lazily init converter/texture after async open)
 		if (last_frame->get_format() == FFmpegFrameFormat::YUV420P || last_frame->get_format() == FFmpegFrameFormat::YUVA420P) {
 			Ref<Image> y_plane = last_frame->get_yuv_image_plane(0);
 			Ref<Image> u_plane = last_frame->get_yuv_image_plane(1);
@@ -227,16 +238,28 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
 			ERR_FAIL_COND(!u_plane.is_valid());
 			ERR_FAIL_COND(!v_plane.is_valid());
 
-			yuv_converter->set_plane_image(0, y_plane);
-			yuv_converter->set_plane_image(1, u_plane);
-			yuv_converter->set_plane_image(2, v_plane);
-			yuv_converter->set_plane_image(3, a_plane);
-			yuv_converter->convert();
+			if (!yuv_converter.is_valid()) {
+				Vector2i sz = decoder->get_size();
+				if (sz.x > 0 && sz.y > 0) {
+					yuv_converter.instantiate();
+					yuv_converter->set_frame_size(sz);
+					yuv_texture = yuv_converter->get_output_texture();
+				}
+			}
+			if (yuv_converter.is_valid()) {
+				yuv_converter->set_plane_image(0, y_plane);
+				yuv_converter->set_plane_image(1, u_plane);
+				yuv_converter->set_plane_image(2, v_plane);
+				yuv_converter->set_plane_image(3, a_plane);
+				yuv_converter->convert();
+			}
 			// RGBA texture handling
-		} else if (texture.is_valid()) {
-			if (texture->get_size() != last_frame_image->get_size() || texture->get_format() != last_frame_image->get_format()) {
+		} else if (last_frame_image.is_valid()) {
+			if (!texture.is_valid()) {
+				texture = ImageTexture::create_from_image(last_frame_image);
+			} else if (texture->get_size() != last_frame_image->get_size() || texture->get_format() != last_frame_image->get_format()) {
 				ZoneNamedN(__img_upate_slow, "Image update slow", true);
-				texture->set_image(last_frame_image); // should never happen, but life has many doors ed-boy...
+				texture->set_image(last_frame_image);
 			} else {
 				ZoneNamedN(__img_upate_fast, "Image update fast", true);
 				texture->update(last_frame_image);
@@ -275,16 +298,19 @@ void FFmpegVideoStreamPlayback::update_internal(double p_delta) {
 		// TODO: seek audio stream individually if it desyncs
 	}
 
+	const int audio_ch = decoder->get_audio_channel_count();
 	List<Ref<DecodedAudioFrame>>::Element *next_audio_frame = available_audio_frames.front();
 	while (next_audio_frame && check_next_audio_frame_valid(next_audio_frame->get())) {
 		ZoneNamedN(__audio_mix, "Audio mix", true);
 		Ref<DecodedAudioFrame> audio_frame = next_audio_frame->get();
-		int sample_count = audio_frame->get_sample_data().size() / decoder->get_audio_channel_count();
+		if (audio_ch > 0) {
+			int sample_count = audio_frame->get_sample_data().size() / audio_ch;
 #ifdef GDEXTENSION
-		mix_audio(sample_count, audio_frame->get_sample_data(), 0);
+			mix_audio(sample_count, audio_frame->get_sample_data(), 0);
 #else
-		mix_callback(mix_udata, audio_frame->get_sample_data().ptr(), sample_count);
+			mix_callback(mix_udata, audio_frame->get_sample_data().ptr(), sample_count);
 #endif
+		}
 		next_audio_frame = next_audio_frame->next();
 		available_audio_frames.pop_front();
 	}
@@ -355,24 +381,8 @@ Error FFmpegVideoStreamPlayback::load(Ref<FileAccess> p_file_access) {
 		prof_acc[i] = 0;
 	}
 	decoder = Ref<VideoDecoder>(memnew(VideoDecoder(p_file_access)));
-
+	// P0-2: Non-blocking async open on decode thread (0 main-thread stall)
 	decoder->start_decoding();
-	Vector2i size = decoder->get_size();
-	if (decoder->get_decoder_state() == VideoDecoder::FAULTED) {
-		return FAILED;
-	}
-
-	if (decoder->get_frame_format() == FFmpegFrameFormat::YUV420P || decoder->get_frame_format() == FFmpegFrameFormat::YUVA420P) {
-		yuv_converter.instantiate();
-		yuv_converter->set_frame_size(size);
-		yuv_texture = yuv_converter->get_output_texture();
-	} else {
-#ifdef GDEXTENSION
-		texture = ImageTexture::create_from_image(Image::create(size.x, size.y, false, Image::FORMAT_RGBA8));
-#else
-		texture = ImageTexture::create_from_image(Image::create_empty(size.x, size.y, false, Image::FORMAT_RGBA8));
-#endif
-	}
 	return OK;
 }
 
@@ -391,16 +401,18 @@ void FFmpegVideoStreamPlayback::set_paused_internal(bool p_paused) {
 void FFmpegVideoStreamPlayback::play_internal() {
 	uint64_t pl0 = prof_enabled ? Time::get_singleton()->get_ticks_usec() : 0;
 	prof_play_calls++;
-	if (decoder->get_decoder_state() == VideoDecoder::FAULTED) {
+	if (!decoder.is_valid() || decoder->get_decoder_state() == VideoDecoder::FAULTED) {
 		playing = false;
 		return;
 	}
+	const VideoDecoder::DecoderState st = decoder->get_decoder_state();
+	const bool needs_rewind = (st != VideoDecoder::PREPARING)
+			&& (playback_position > 0.0 || decoder->get_last_decoded_frame_time() > 0.0 || st == VideoDecoder::END_OF_STREAM);
 	clear();
-	playback_position = 0;
-	// 只在解码线程**尚未产出任何帧**时才做这次同步 seek（它是阻塞主线程的）：
-	// 若已经解出过帧（例如引擎重复调用 play()），再 seek(0,true) 会白等一次完整 seek。
-	if (!decoder->is_running() || decoder->get_last_decoded_frame_time() <= 0.0) {
-		decoder->seek(0, true);
+	playback_position = 0.0;
+	// P0-2: Non-blocking async rewind (never block main thread with seek(0, true))
+	if (needs_rewind) {
+		decoder->seek(0.0, false);
 	}
 	just_seeked = true;
 	playing = true;
@@ -413,8 +425,10 @@ void FFmpegVideoStreamPlayback::stop_internal() {
 	prof_stop_calls++;
 	if (playing) {
 		clear();
-		playback_position = 0.0f;
-		decoder->seek(playback_position, true);
+		playback_position = 0.0;
+		if (decoder.is_valid() && decoder->get_decoder_state() != VideoDecoder::PREPARING) {
+			decoder->seek(0.0, false);
+		}
 		just_seeked = true;
 		texture.unref();
 	}
@@ -475,6 +489,14 @@ int FFmpegVideoStreamPlayback::get_channels_internal() const {
 }
 
 FFmpegVideoStreamPlayback::FFmpegVideoStreamPlayback() {
+}
+
+FFmpegVideoStreamPlayback::~FFmpegVideoStreamPlayback() {
+	// P0-2: Hand VideoDecoder off to background video-retire thread (0 main-thread join)
+	if (decoder.is_valid()) {
+		VideoDecoder::retire(decoder);
+		decoder.unref();
+	}
 }
 
 void FFmpegVideoStreamPlayback::clear() {

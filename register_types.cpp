@@ -98,6 +98,7 @@ void uninitialize_ffmpeg_module(ModuleInitializationLevel p_level) {
 	if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
 		return;
 	}
+	VideoDecoder::shutdown_retire_thread();
 #ifdef GDEXTENSION
 	ResourceLoader::get_singleton()->remove_resource_format_loader(ffmpeg_loader);
 #else

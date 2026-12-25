@@ -29,6 +29,92 @@
 /**************************************************************************/
 
 #include "video_decoder.h"
+
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+
+// P0-2: Lightweight background video-retire thread so main thread never blocks on
+// VideoDecoder::~VideoDecoder() (thread->join() + avformat_close_input()).
+namespace {
+struct VideoRetirePool {
+	std::mutex mtx;
+	std::condition_variable cv;
+	std::deque<Ref<VideoDecoder>> queue;
+	std::thread *worker = nullptr;
+	bool stopping = false;
+
+	void ensure_started_locked() {
+		if (worker != nullptr || stopping) {
+			return;
+		}
+		worker = new std::thread([this]() {
+			while (true) {
+				Ref<VideoDecoder> item;
+				{
+					std::unique_lock<std::mutex> lock(mtx);
+					cv.wait(lock, [this]() { return stopping || !queue.empty(); });
+					if (queue.empty()) {
+						if (stopping) {
+							break;
+						}
+						continue;
+					}
+					item = queue.front();
+					queue.pop_front();
+				}
+				// Release Ref<VideoDecoder> off main thread -> triggers ~VideoDecoder() join & FFmpeg free
+				item.unref();
+			}
+		});
+	}
+
+	void enqueue(Ref<VideoDecoder> p_decoder) {
+		if (!p_decoder.is_valid()) {
+			return;
+		}
+		p_decoder->request_abort();
+		std::unique_lock<std::mutex> lock(mtx);
+		if (stopping) {
+			lock.unlock();
+			p_decoder.unref();
+			return;
+		}
+		ensure_started_locked();
+		queue.push_back(p_decoder);
+		cv.notify_one();
+	}
+
+	void shutdown() {
+		std::thread *to_join = nullptr;
+		{
+			std::unique_lock<std::mutex> lock(mtx);
+			stopping = true;
+			to_join = worker;
+			worker = nullptr;
+		}
+		cv.notify_all();
+		if (to_join != nullptr) {
+			if (to_join->joinable()) {
+				to_join->join();
+			}
+			delete to_join;
+		}
+		// Drain any remaining refs
+		std::deque<Ref<VideoDecoder>> leftover;
+		{
+			std::unique_lock<std::mutex> lock(mtx);
+			leftover.swap(queue);
+		}
+		leftover.clear();
+	}
+};
+
+VideoRetirePool &get_retire_pool() {
+	static VideoRetirePool pool;
+	return pool;
+}
+} // namespace
 #include "ffmpeg_frame.h"
 
 #include "libavcodec/codec.h"
@@ -220,14 +306,14 @@ Error VideoDecoder::recreate_codec_context() {
 	}
 
 	AVCodecParameters codec_params = *video_stream->codecpar;
-	// YUV conversion needs rendering device
-	bool has_rendering_device = RenderingServer::get_singleton()->get_rendering_device() != nullptr;
+	// YUV conversion needs rendering device (cached on main thread in constructor for thread safety)
 	bool is_yuv_pixel_fmt = codec_params.format == AVPixelFormat::AV_PIX_FMT_YUV420P || codec_params.format == AVPixelFormat::AV_PIX_FMT_YUVA420P;
 	if (is_yuv_pixel_fmt && has_rendering_device) {
 		frame_format = codec_params.format == AVPixelFormat::AV_PIX_FMT_YUV420P ? FFmpegFrameFormat::YUV420P : FFmpegFrameFormat::YUVA420P;
 	} else {
 		frame_format = FFmpegFrameFormat::RGBA8;
 	}
+	cached_frame_format.store(frame_format, std::memory_order_release);
 
 	const AVCodec *decoder = forced_video_codec;
 	if (!decoder) {
@@ -286,15 +372,19 @@ Error VideoDecoder::recreate_codec_context() {
 }
 
 void VideoDecoder::_seek_command(double p_target_timestamp) {
+	if (format_context == nullptr || video_codec_context == nullptr || video_stream == nullptr) {
+		skip_current_outputs.clear();
+		return;
+	}
 	avcodec_flush_buffers(video_codec_context);
 	av_seek_frame(format_context, video_stream->index, (long)(p_target_timestamp / video_time_base_in_seconds / 1000.0), AVSEEK_FLAG_BACKWARD);
 	// No need to seek the audio stream separately since it is seeked automatically with the video stream
 	// due to being in the same file
-	if (has_audio) {
+	if (has_audio && audio_codec_context != nullptr) {
 		avcodec_flush_buffers(audio_codec_context);
 	}
 	skip_output_until_time = p_target_timestamp;
-	decoder_state = DecoderState::READY;
+	decoder_state.store(DecoderState::READY, std::memory_order_release);
 	skip_current_outputs.clear();
 	if (video_stream && video_stream->avg_frame_rate.num > 0) {
 		video_frame_count = (int)(p_target_timestamp * video_stream->avg_frame_rate.num / (1000.0 * video_stream->avg_frame_rate.den));
@@ -305,6 +395,36 @@ void VideoDecoder::_seek_command(double p_target_timestamp) {
 
 void VideoDecoder::_thread_func(void *userdata) {
 	VideoDecoder *decoder = (VideoDecoder *)userdata;
+
+	// P0-2: Asynchronous open (prepare_decoding + recreate_codec_context) on decode thread
+	if (decoder->format_context == nullptr && !decoder->thread_abort.is_set()) {
+		decoder->prepare_decoding();
+		if (decoder->thread_abort.is_set()) {
+			decoder->decoder_state.store(DecoderState::STOPPED, std::memory_order_release);
+			return;
+		}
+		Error codec_err = decoder->recreate_codec_context();
+		if (decoder->thread_abort.is_set()) {
+			decoder->decoder_state.store(DecoderState::STOPPED, std::memory_order_release);
+			return;
+		}
+		if (decoder->video_stream == nullptr || codec_err != OK) {
+			decoder->decoder_state.store(DecoderState::FAULTED, std::memory_order_release);
+			return;
+		}
+		decoder->cached_duration.store(decoder->duration, std::memory_order_release);
+		if (decoder->video_codec_context != nullptr) {
+			decoder->cached_width.store(decoder->video_codec_context->width, std::memory_order_release);
+			decoder->cached_height.store(decoder->video_codec_context->height, std::memory_order_release);
+		}
+		if (decoder->has_audio && decoder->audio_codec_context != nullptr) {
+			decoder->cached_audio_mix_rate.store(decoder->audio_codec_context->sample_rate, std::memory_order_release);
+			decoder->cached_audio_channels.store(decoder->audio_codec_context->ch_layout.nb_channels, std::memory_order_release);
+		}
+		decoder->decoder_state.store(DecoderState::READY, std::memory_order_release);
+		decoder->decoder_commands.flush_if_pending();
+	}
+
 	AVPacket *packet = av_packet_alloc();
 	AVFrame *receive_frame = av_frame_alloc();
 
@@ -315,7 +435,8 @@ void VideoDecoder::_thread_func(void *userdata) {
 #endif
 	CharString str = video_decoding_str.utf8();
 	while (!decoder->thread_abort.is_set()) {
-		switch (decoder->decoder_state) {
+		const DecoderState cur_state = decoder->get_decoder_state();
+		switch (cur_state) {
 			case READY:
 			case RUNNING: {
 				decoder->decoded_frames_mutex->lock();
@@ -326,7 +447,7 @@ void VideoDecoder::_thread_func(void *userdata) {
 					decoder->_decode_next_frame(packet, receive_frame);
 					FrameMarkEnd(video_decoding);
 				} else {
-					decoder->decoder_state = DecoderState::READY;
+					decoder->decoder_state.store(DecoderState::READY, std::memory_order_release);
 					OS::get_singleton()->delay_usec(1000);
 				}
 			} break;
@@ -335,8 +456,12 @@ void VideoDecoder::_thread_func(void *userdata) {
 				// A Seek() operation will trigger a state change, allowing decoding to potentially start again.
 				OS::get_singleton()->delay_usec(50000);
 			} break;
+			case FAULTED:
+			case STOPPED: {
+				OS::get_singleton()->delay_usec(10000);
+			} break;
 			default: {
-				ERR_PRINT("Invalid decoder state");
+				OS::get_singleton()->delay_usec(1000);
 			} break;
 		}
 		decoder->decoder_commands.flush_if_pending();
@@ -348,7 +473,7 @@ void VideoDecoder::_thread_func(void *userdata) {
 				print_line(vformat("[ffmpeg-dec] read ok=%d eof=%d eagain=%d err=%d | recv=%d skip=%d push=%d last_t=%.1f start_time=%.0f state=%d counter=%d",
 						decoder->p_read_ok, decoder->p_read_eof, decoder->p_read_eagain, decoder->p_read_err,
 						decoder->p_recv, decoder->p_skip, decoder->p_push, decoder->p_last_time, decoder->p_start_time,
-						(int)decoder->decoder_state, decoder->video_frame_count));
+						(int)decoder->get_decoder_state(), decoder->video_frame_count));
 				decoder->p_read_ok = 0;
 				decoder->p_read_eof = 0;
 				decoder->p_read_eagain = 0;
@@ -363,8 +488,8 @@ void VideoDecoder::_thread_func(void *userdata) {
 	av_packet_free(&packet);
 	av_frame_free(&receive_frame);
 
-	if (decoder->decoder_state != DecoderState::FAULTED) {
-		decoder->decoder_state = DecoderState::STOPPED;
+	if (decoder->get_decoder_state() != DecoderState::FAULTED) {
+		decoder->decoder_state.store(DecoderState::STOPPED, std::memory_order_release);
 	}
 }
 
@@ -378,7 +503,7 @@ void VideoDecoder::_decode_next_frame(AVPacket *p_packet, AVFrame *p_receive_fra
 
 	if (read_frame_result >= 0) {
 		p_read_ok++;
-		decoder_state = DecoderState::RUNNING;
+		decoder_state.store(DecoderState::RUNNING, std::memory_order_release);
 
 		bool unref_packet = true;
 
@@ -406,11 +531,11 @@ void VideoDecoder::_decode_next_frame(AVPacket *p_packet, AVFrame *p_receive_fra
 		if (looping) {
 			seek(0);
 		} else {
-			decoder_state = DecoderState::END_OF_STREAM;
+			decoder_state.store(DecoderState::END_OF_STREAM, std::memory_order_release);
 		}
 	} else if (read_frame_result == -EAGAIN) {
 		p_read_eagain++;
-		decoder_state = DecoderState::READY;
+		decoder_state.store(DecoderState::READY, std::memory_order_release);
 		OS::get_singleton()->delay_usec(1000);
 	} else {
 		p_read_err++;
@@ -785,17 +910,21 @@ void VideoDecoder::seek(double p_time, bool p_wait) {
 
 void VideoDecoder::start_decoding() {
 	ERR_FAIL_COND_MSG(thread != nullptr, "Cannot start decoding once already started");
-	if (format_context == nullptr) {
-		prepare_decoding();
-		Error codec_context_create_error = recreate_codec_context();
-
-		if (video_stream == nullptr || codec_context_create_error != OK) {
-			decoder_state = DecoderState::FAULTED;
-			return;
-		}
-	}
-
+	// P0-2: Move prepare_decoding() + recreate_codec_context() onto decode thread (0ms main-thread block)
+	decoder_state.store(DecoderState::PREPARING, std::memory_order_release);
 	thread = memnew(std::thread(_thread_func, this));
+}
+
+void VideoDecoder::request_abort() {
+	thread_abort.set_to(true);
+}
+
+void VideoDecoder::retire(Ref<VideoDecoder> p_decoder) {
+	get_retire_pool().enqueue(p_decoder);
+}
+
+void VideoDecoder::shutdown_retire_thread() {
+	get_retire_pool().shutdown();
 }
 
 void VideoDecoder::return_frames(Vector<Ref<DecodedFrame>> p_frames) {
@@ -828,7 +957,7 @@ Vector<Ref<DecodedAudioFrame>> VideoDecoder::get_decoded_audio_frames() {
 }
 
 VideoDecoder::DecoderState VideoDecoder::get_decoder_state() const {
-	return decoder_state;
+	return static_cast<DecoderState>(decoder_state.load(std::memory_order_acquire));
 }
 
 double VideoDecoder::get_last_decoded_frame_time() const {
@@ -836,32 +965,26 @@ double VideoDecoder::get_last_decoded_frame_time() const {
 }
 
 bool VideoDecoder::is_running() const {
-	return decoder_state == DecoderState::RUNNING;
+	const DecoderState st = get_decoder_state();
+	return st == DecoderState::RUNNING || st == DecoderState::PREPARING;
 }
 
 double VideoDecoder::get_duration() const {
-	return duration;
+	return cached_duration.load(std::memory_order_acquire);
 }
 
 Vector2i VideoDecoder::get_size() const {
-	if (video_codec_context) {
-		return Vector2i(video_codec_context->width, video_codec_context->height);
-	}
-	return Vector2i();
+	const int w = cached_width.load(std::memory_order_acquire);
+	const int h = cached_height.load(std::memory_order_acquire);
+	return Vector2i(w, h);
 }
 
 int VideoDecoder::get_audio_mix_rate() const {
-	if (audio_stream) {
-		return audio_codec_context->sample_rate;
-	}
-	return 0;
+	return cached_audio_mix_rate.load(std::memory_order_acquire);
 }
 
 int VideoDecoder::get_audio_channel_count() const {
-	if (audio_stream) {
-		return audio_codec_context->ch_layout.nb_channels;
-	}
-	return 0;
+	return cached_audio_channels.load(std::memory_order_acquire);
 }
 
 VideoDecoder::VideoDecoder(Ref<FileAccess> p_file) {
@@ -871,6 +994,8 @@ VideoDecoder::VideoDecoder(Ref<FileAccess> p_file) {
 	scaler_frames_mutex.instantiate();
 	decoded_frames_mutex.instantiate();
 	audio_buffer_mutex.instantiate();
+	RenderingServer *rs = RenderingServer::get_singleton();
+	has_rendering_device = (rs != nullptr && rs->get_rendering_device() != nullptr);
 	prof_enabled = bool(ProjectSettings::get_singleton()->get_setting("debug/ffmpeg_bga_prof", false));
 	if (prof_enabled) {
 		p_last_print_us = Time::get_singleton()->get_ticks_usec();

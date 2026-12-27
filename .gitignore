@@ -278,6 +278,7 @@ Generated\ Files/
 *.ilk
 *.meta
 *.obj
+*.windows.*.obj.import
 *.iobj
 *.pch
 *.pdb

@@ -73,8 +73,6 @@ if not env["verbose"]:
 
 env.Append(CPPDEFINES=["GDEXTENSION"])
 env.Append(CPPPATH=["../"])
-sources = Glob("../*.cpp")
-sources.extend(Glob("*.cpp"))
 ffmpeg_path = env["ffmpeg_path"]
 
 ffmpeg_libs = ["avcodec", "avfilter", "avformat", "avutil", "swresample", "swscale"]
@@ -94,6 +92,16 @@ if env["platform"] == "windows" and sys.platform == "win32" and not env.get("is_
             "-static-libstdc++",
         ]
     )
+
+# gdextension_build is hidden from Godot, which treats .obj as Wavefront
+# meshes. Keep objects outside build/ as CI publishes that directory.
+object_dir = "obj/" + env["suffix"].lstrip(".")
+objects = []
+for group, pattern in (("core", "../*.cpp"), ("gdextension", "*.cpp")):
+    for source in Glob(pattern):
+        target = f"{object_dir}/{group}/{source.name}$SHOBJSUFFIX"
+        objects.extend(env.SharedObject(target=target, source=source))
+
 if env["platform"] == "macos":
     methods.write_macos_plist(
         f"{addon_platform_dir}/libgdffmpeg.macos.{env['target']}.framework",
@@ -103,12 +111,12 @@ if env["platform"] == "macos":
     )
     library = env.SharedLibrary(
         f"{addon_platform_dir}/libgdffmpeg.macos.{env['target']}.framework/libgdffmpeg_advanced.macos.{env['target']}",
-        source=sources,
+        source=objects,
     )
 else:
     library = env.SharedLibrary(
         f"{addon_platform_dir}/libgdffmpeg{env['suffix']}{env['SHLIBSUFFIX']}",
-        source=sources,
+        source=objects,
     )
 
 
@@ -121,8 +129,8 @@ def install_gdextension_libname(target, source, env):
 
 
 ffmpeg_install_action = ffmpeg_download.ffmpeg_install(env, f"#{addon_platform_dir}", ffmpeg_path)
-env.Depends(sources, env.Install(addon_base_dir, "ffmpeg.gdextension"))
-env.Depends(sources, ffmpeg_install_action)
+env.Depends(objects, env.Install(addon_base_dir, "ffmpeg.gdextension"))
+env.Depends(objects, ffmpeg_install_action)
 
 env.GLSL_HEADER("../yuv_to_rgb.glsl")
 env.Depends(Glob("../*.glsl.gen.h"), ["#glsl_builders.py"])

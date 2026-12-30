@@ -30,9 +30,8 @@
 
 #include "video_decoder.h"
 
-#include <condition_variable>
+#include <chrono>
 #include <deque>
-#include <mutex>
 
 // P0-2: Lightweight background video-retire thread so main thread never blocks on
 // VideoDecoder::~VideoDecoder() (thread->join() + avformat_close_input()).
@@ -133,32 +132,38 @@ VideoRetirePool &get_retire_pool() {
 extern "C" {
 #include "libavformat/avformat.h"
 #include "libavformat/avio.h"
+#include "libavutil/hwcontext.h"
 }
 
 const int MAX_PENDING_FRAMES = 3;
 
-bool is_hardware_pixel_format(AVPixelFormat p_fmt) {
-	switch (p_fmt) {
-		case AV_PIX_FMT_VDPAU:
-		case AV_PIX_FMT_CUDA:
-		case AV_PIX_FMT_VAAPI:
-		case AV_PIX_FMT_DXVA2_VLD:
-		case AV_PIX_FMT_QSV:
-		case AV_PIX_FMT_VIDEOTOOLBOX:
-		case AV_PIX_FMT_D3D11:
-		case AV_PIX_FMT_D3D11VA_VLD:
-		case AV_PIX_FMT_DRM_PRIME:
-		case AV_PIX_FMT_OPENCL:
-		case AV_PIX_FMT_MEDIACODEC:
-		case AV_PIX_FMT_VULKAN:
-		case AV_PIX_FMT_MMAL: {
-			return true;
-		}
-		default: {
-			return false;
+// Only negotiate a surface that we know how to download. FFmpeg can call
+// get_format again without that format if the adapter rejects this profile.
+AVPixelFormat VideoDecoder::_select_hw_format(AVCodecContext *ctx, const AVPixelFormat *formats) {
+	const auto wanted = static_cast<VideoDecoder *>(ctx->opaque)->hw_pixel_format;
+	for (; *formats != AV_PIX_FMT_NONE; ++formats) {
+		if (*formats == wanted) {
+			return wanted;
 		}
 	}
-	return false;
+	return AV_PIX_FMT_NONE;
+}
+
+static const AVCodecHWConfig *find_hw_config(const AVCodec *decoder) {
+#ifdef _WIN32
+	for (int i = 0; decoder; ++i) {
+		const AVCodecHWConfig *config = avcodec_get_hw_config(decoder, i);
+		if (!config) {
+			break;
+		}
+		if (config->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
+				config->pix_fmt == AV_PIX_FMT_D3D11 &&
+				(config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
+			return config;
+		}
+	}
+#endif
+	return nullptr;
 }
 
 int VideoDecoder::_read_packet_callback(void *p_opaque, uint8_t *p_buf, int p_buf_size) {
@@ -300,6 +305,65 @@ void VideoDecoder::prepare_decoding() {
 	}
 }
 
+int VideoDecoder::_init_video_codec(const AVCodec *p_decoder, const AVCodecHWConfig *p_hw) {
+	avcodec_free_context(&video_codec_context);
+	hw_pixel_format = AV_PIX_FMT_NONE;
+	if (!p_decoder) {
+		return AVERROR_DECODER_NOT_FOUND;
+	}
+	video_codec_context = avcodec_alloc_context3(p_decoder);
+	if (!video_codec_context) {
+		return AVERROR(ENOMEM);
+	}
+	video_codec_context->pkt_timebase = video_stream->time_base;
+	int result = avcodec_parameters_to_context(video_codec_context, video_stream->codecpar);
+	if (result < 0) {
+		return result;
+	}
+	// Keep slice threading on software decode. Frame threads broke packet
+	// timestamps on legacy BGA streams (Phase 7, #27).
+	video_codec_context->thread_type = FF_THREAD_SLICE;
+	video_codec_context->thread_count = p_hw ? 1 : 0;
+	if (p_hw) {
+		// The codec context owns the device reference, including failed opens.
+		result = av_hwdevice_ctx_create(&video_codec_context->hw_device_ctx, p_hw->device_type, nullptr, nullptr, 0);
+		if (result < 0) {
+			return result;
+		}
+		hw_pixel_format = p_hw->pix_fmt;
+		video_codec_context->opaque = this;
+		video_codec_context->get_format = _select_hw_format;
+	}
+	return avcodec_open2(video_codec_context, p_decoder, nullptr);
+}
+
+int VideoDecoder::_open_video_codec() {
+	const AVCodecID id = video_stream->codecpar->codec_id;
+	// The existing GPU converter consumes 8-bit planar 4:2:0. Leave alpha,
+	// high bit depths, legacy codecs and the CPU RGBA path unchanged.
+	if (hw_decoding_allowed && frame_format == FFmpegFrameFormat::YUV420P &&
+			(id == AV_CODEC_ID_H264 || id == AV_CODEC_ID_HEVC || id == AV_CODEC_ID_VP9 || id == AV_CODEC_ID_AV1) &&
+			!av_dict_get(video_stream->metadata, "alpha_mode", nullptr, 0)) {
+		// Use FFmpeg's native decoders for HW negotiation, preserving the
+		// preferred software codec (e.g. libvpx-vp9/libaom-av1) for fallback.
+		const AVCodec *native = avcodec_find_decoder_by_name(avcodec_get_name(id));
+		if (const AVCodecHWConfig *config = find_hw_config(native)) {
+			int result = _init_video_codec(native, config);
+			if (result >= 0) {
+				return result;
+			}
+			print_line(vformat("[ffmpeg-video] %s init failed, using software: %s",
+					av_hwdevice_get_type_name(config->device_type), ffmpeg_get_error_message(result)));
+		}
+	}
+	const AVCodec *software = forced_video_codec ? forced_video_codec : avcodec_find_decoder(id);
+	int result = _init_video_codec(software, nullptr);
+	if (result >= 0) {
+		print_line(vformat("[ffmpeg-video] software %s", software->name));
+	}
+	return result;
+}
+
 Error VideoDecoder::recreate_codec_context() {
 	if (video_stream == nullptr) {
 		return ERR_BUG;
@@ -315,38 +379,8 @@ Error VideoDecoder::recreate_codec_context() {
 	}
 	cached_frame_format.store(frame_format, std::memory_order_release);
 
-	const AVCodec *decoder = forced_video_codec;
-	if (!decoder) {
-		decoder = avcodec_find_decoder(video_stream->codecpar->codec_id);
-	}
-	if (video_codec_context != nullptr) {
-		avcodec_free_context(&video_codec_context);
-	}
-	video_codec_context = avcodec_alloc_context3(decoder);
-	video_codec_context->pkt_timebase = video_stream->time_base;
-
-	ERR_FAIL_COND_V_MSG(video_codec_context == nullptr, FAILED, vformat("Couldn't allocate codec context: %s", decoder->name));
-
-	int param_copy_result = avcodec_parameters_to_context(video_codec_context, &codec_params);
-
-	ERR_FAIL_COND_V_MSG(param_copy_result < 0, FAILED, vformat("Couldn't copy codec parameters from %s: %s", decoder->name, ffmpeg_get_error_message(param_copy_result)));
-
-	// 多线程解码：**切片线程**（FF_THREAD_SLICE）+ 自动核数。
-	// 背景（七补27）：帧线程（FRAME）不把 demuxer 的 packet 时间戳传给解码帧
-	// （best_effort_timestamp / pts = AV_NOPTS_VALUE）→ 帧被 skip 检查判为垃圾时间丢弃、
-	// 一帧都到不了播放层、立刻 EOF 循环重开 = 「BGA 视频爬行」。当时的权宜是 thread_count=1
-	// （单线程），但那把 H.264 720p 压到 ~20fps（2026-10-04 实机实证：catricious 的 01.mp4）。
-	// 切片线程在一个帧内部并行、时间戳仍来自 packet 本身 → 既避开帧线程的时间戳坑，又拿到多核
-	// 加速；不支持切片的解码器由 ffmpeg 自动退化为单线程（thread_count=0 = auto）。
-	video_codec_context->thread_type = FF_THREAD_SLICE;
-	video_codec_context->thread_count = 0;
-
-	int open_codec_result = avcodec_open2(video_codec_context, decoder, nullptr);
-	ERR_FAIL_COND_V_MSG(open_codec_result < 0, FAILED, vformat("Error trying to open %s codec: %s", decoder->name, ffmpeg_get_error_message(open_codec_result)));
-
-	print_line("Succesfully initialized video decoder:", decoder->long_name);
-
-	ERR_FAIL_COND_V_MSG(video_codec_context == nullptr, ERR_CANT_CREATE, vformat("Error creating video codec context: Exhausted all available decoders for codec %s", avcodec_get_name(codec_params.codec_id)));
+	const int result = _open_video_codec();
+	ERR_FAIL_COND_V_MSG(result < 0, FAILED, vformat("Could not open video decoder: %s", ffmpeg_get_error_message(result)));
 
 	if (!audio_stream) {
 		return OK;
@@ -371,6 +405,31 @@ Error VideoDecoder::recreate_codec_context() {
 	return OK;
 }
 
+bool VideoDecoder::_try_disable_hw_decoding(int p_error_code) {
+	if (hw_pixel_format == AV_PIX_FMT_NONE || p_error_code >= 0 ||
+			p_error_code == AVERROR(EAGAIN) || p_error_code == AVERROR_EOF) {
+		return false;
+	}
+	hw_decoding_allowed = false;
+	print_line(vformat("[ffmpeg-video] hardware decode failed, retrying in software: %s", ffmpeg_get_error_message(p_error_code)));
+	// Replay from the preceding keyframe. Leave queued frames and the playback
+	// clock intact, and suppress duplicates separately for video and audio.
+	const double resume_ms = MAX(0.0, MAX(skip_output_until_time, last_video_output_ms));
+	discard_video_through_ms = last_video_output_ms;
+	discard_audio_through_ms = last_audio_output_ms;
+	const int64_t start = video_stream->start_time == AV_NOPTS_VALUE ? 0 : video_stream->start_time;
+	const int64_t timestamp = start + (int64_t)(resume_ms / (1000.0 * video_time_base_in_seconds));
+	if (_open_video_codec() < 0 || av_seek_frame(format_context, video_stream->index, timestamp, AVSEEK_FLAG_BACKWARD) < 0) {
+		decoder_state.store(DecoderState::FAULTED, std::memory_order_release);
+		return true;
+	}
+	if (has_audio) {
+		avcodec_flush_buffers(audio_codec_context);
+	}
+	decoder_state.store(DecoderState::READY, std::memory_order_release);
+	return true;
+}
+
 void VideoDecoder::_seek_command(double p_target_timestamp) {
 	if (format_context == nullptr || video_codec_context == nullptr || video_stream == nullptr) {
 		skip_current_outputs.clear();
@@ -384,6 +443,10 @@ void VideoDecoder::_seek_command(double p_target_timestamp) {
 		avcodec_flush_buffers(audio_codec_context);
 	}
 	skip_output_until_time = p_target_timestamp;
+	last_video_output_ms = -1.0;
+	last_audio_output_ms = -1.0;
+	discard_video_through_ms = -1.0;
+	discard_audio_through_ms = -1.0;
 	decoder_state.store(DecoderState::READY, std::memory_order_release);
 	skip_current_outputs.clear();
 	if (video_stream && video_stream->avg_frame_rate.num > 0) {
@@ -452,9 +515,12 @@ void VideoDecoder::_thread_func(void *userdata) {
 				}
 			} break;
 			case END_OF_STREAM: {
-				// While at the end of the stream, avoid attempting to read further as this comes with a non-negligible overhead.
-				// A Seek() operation will trigger a state change, allowing decoding to potentially start again.
-				OS::get_singleton()->delay_usec(50000);
+				// Stay idle at EOF but wake immediately for a loop/seek. A fixed
+				// 50 ms sleep can cost three frames at 60 fps.
+				std::unique_lock<std::mutex> lock(decoder->idle_mutex);
+				decoder->idle_cv.wait_for(lock, std::chrono::milliseconds(50), [decoder]() {
+					return decoder->skip_current_outputs.is_set() || decoder->thread_abort.is_set();
+				});
 			} break;
 			case FAULTED:
 			case STOPPED: {
@@ -513,6 +579,10 @@ void VideoDecoder::_decode_next_frame(AVPacket *p_packet, AVFrame *p_receive_fra
 				codec_ctx = audio_codec_context;
 			}
 			int send_packet_result = _send_packet(codec_ctx, p_receive_frame, p_packet);
+			if (codec_ctx == video_codec_context && _try_disable_hw_decoding(send_packet_result)) {
+				av_packet_unref(p_packet);
+				return;
+			}
 
 			if (send_packet_result == -EAGAIN) {
 				unref_packet = false;
@@ -524,7 +594,9 @@ void VideoDecoder::_decode_next_frame(AVPacket *p_packet, AVFrame *p_receive_fra
 		}
 	} else if (read_frame_result == AVERROR_EOF) {
 		p_read_eof++;
-		_send_packet(video_codec_context, p_receive_frame, nullptr);
+		if (_try_disable_hw_decoding(_send_packet(video_codec_context, p_receive_frame, nullptr))) {
+			return;
+		}
 		if (has_audio) {
 			_send_packet(audio_codec_context, p_receive_frame, nullptr);
 		}
@@ -555,18 +627,21 @@ int VideoDecoder::_send_packet(AVCodecContext *p_codec_context, AVFrame *p_recei
 	// otherwise we would get stuck in an infinite loop.
 	if (send_packet_result == 0 || send_packet_result == -EAGAIN) {
 		if (p_codec_context == video_codec_context) {
-			_read_decoded_frames(p_receive_frame);
+			const int result = _read_decoded_frames(p_receive_frame);
+			if (result < 0) {
+				return result;
+			}
 		} else {
 			_read_decoded_audio_frames(p_receive_frame);
 		}
-	} else if (format_context->streams[p_packet->stream_index]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+	} else if (p_codec_context == video_codec_context && send_packet_result != AVERROR_EOF) {
 		print_line(vformat("Failed to send avcodec packet: %s", ffmpeg_get_error_message(send_packet_result)));
 	}
 
 	return send_packet_result;
 }
 
-void VideoDecoder::_read_decoded_frames(AVFrame *p_received_frame) {
+int VideoDecoder::_read_decoded_frames(AVFrame *p_received_frame) {
 	Ref<Image> image;
 	PackedByteArray unwrapped_frame;
 	while (true) {
@@ -576,6 +651,7 @@ void VideoDecoder::_read_decoded_frames(AVFrame *p_received_frame) {
 		if (receive_frame_result < 0) {
 			if (receive_frame_result != -EAGAIN && receive_frame_result != AVERROR_EOF) {
 				print_line(vformat("Failed to receive frame from avcodec: %s", ffmpeg_get_error_message(receive_frame_result)));
+				return receive_frame_result;
 			}
 
 			break;
@@ -584,7 +660,8 @@ void VideoDecoder::_read_decoded_frames(AVFrame *p_received_frame) {
 		p_recv++;
 		// use `best_effort_timestamp` as it can be more accurate if timestamps from the source file (pts) are broken.
 		int64_t frame_timestamp = p_received_frame->best_effort_timestamp != AV_NOPTS_VALUE ? p_received_frame->best_effort_timestamp : p_received_frame->pts;
-		double frame_time = (frame_timestamp - video_stream->start_time) * video_time_base_in_seconds * 1000.0;
+		const int64_t start = video_stream->start_time == AV_NOPTS_VALUE ? 0 : video_stream->start_time;
+		double frame_time = frame_timestamp == AV_NOPTS_VALUE ? -1.0 : (frame_timestamp - start) * video_time_base_in_seconds * 1000.0;
 		if (frame_timestamp == AV_NOPTS_VALUE || frame_time < 0.0) {
 			// No usable timestamp (raw MPEG-1 demuxed packets carry no pts and the decoder
 			// may produce a garbage best_effort_timestamp). Fall back to a frame counter at
@@ -595,24 +672,50 @@ void VideoDecoder::_read_decoded_frames(AVFrame *p_received_frame) {
 			video_frame_count++;
 		}
 
-		if (skip_output_until_time > frame_time || skip_current_outputs.is_set()) {
+		if (skip_output_until_time > frame_time || frame_time <= discard_video_through_ms || skip_current_outputs.is_set()) {
 			p_skip++;
 			continue;
+		}
+		Ref<FFmpegFrame> frame;
+		frame.instantiate();
+		if (hw_pixel_format != AV_PIX_FMT_NONE) {
+			// Download on the decode thread. Never pass D3D textures to Godot
+			// or retain a decoder surface in the presentation queue.
+			int result = p_received_frame->format == hw_pixel_format ?
+					av_hwframe_transfer_data(frame->get_frame(), p_received_frame, 0) : AVERROR(EINVAL);
+			av_frame_unref(p_received_frame);
+			if (result < 0) {
+				return result;
+			}
+			if (frame->get_frame()->format != AV_PIX_FMT_NV12) {
+				return AVERROR(ENOSYS);
+			}
+			frame = _ensure_frame_pixel_format(frame, AV_PIX_FMT_YUV420P);
+			if (!frame.is_valid()) {
+				return AVERROR_EXTERNAL;
+			}
+			if (!hw_frame_reported) {
+				hw_frame_reported = true;
+				print_line(vformat("[ffmpeg-video] %s %s %dx%d first hardware frame NV12 -> YUV420P",
+						av_hwdevice_get_type_name(((AVHWDeviceContext *)video_codec_context->hw_device_ctx->data)->type),
+						video_codec_context->codec->name, frame->get_frame()->width, frame->get_frame()->height));
+			}
+		} else {
+			av_frame_move_ref(frame->get_frame(), p_received_frame);
 		}
 		p_push++;
 		p_last_time = frame_time;
 		p_start_time = video_stream ? (double)video_stream->start_time : 0.0;
 
-		Ref<FFmpegFrame> frame;
-		// copy data to a new AVFrame so that `receiveFrame` can be reused.
-		frame.instantiate();
-		av_frame_move_ref(frame->get_frame(), p_received_frame);
-
+		last_video_output_ms = frame_time;
 		last_decoded_frame_time.set(frame_time);
 
 		if (frame_format == FFmpegFrameFormat::YUV420P || frame_format == FFmpegFrameFormat::YUVA420P) {
 			// Special path for YUV images
 			Ref<DecodedFrame> yuv_frame = _unwrap_yuv_frame(frame_time, frame, frame_format);
+			if (hw_pixel_format != AV_PIX_FMT_NONE) {
+				frame->do_return();
+			}
 			decoded_frames_mutex->lock();
 			if (!skip_current_outputs.is_set()) {
 				decoded_frames.push_back(yuv_frame);
@@ -676,6 +779,7 @@ void VideoDecoder::_read_decoded_frames(AVFrame *p_received_frame) {
 		decoded_frames_mutex->unlock();
 #endif
 	}
+	return 0;
 }
 
 void VideoDecoder::_read_decoded_audio_frames(AVFrame *p_received_frame) {
@@ -696,7 +800,7 @@ void VideoDecoder::_read_decoded_audio_frames(AVFrame *p_received_frame) {
 		int64_t frame_timestamp = p_received_frame->best_effort_timestamp != AV_NOPTS_VALUE ? p_received_frame->best_effort_timestamp : p_received_frame->pts;
 		double frame_time = (frame_timestamp - audio_stream->start_time) * audio_time_base_in_seconds * 1000.0;
 
-		if (skip_output_until_time > frame_time || skip_current_outputs.is_set()) {
+		if (skip_output_until_time > frame_time || frame_time <= discard_audio_through_ms || skip_current_outputs.is_set()) {
 			continue;
 		}
 
@@ -716,6 +820,7 @@ void VideoDecoder::_read_decoded_audio_frames(AVFrame *p_received_frame) {
 		audio_buffer_mutex->lock();
 		if (!skip_current_outputs.is_set()) {
 			decoded_audio_frames.push_back(audio_frame);
+			last_audio_output_ms = frame_time;
 		}
 		audio_buffer_mutex->unlock();
 
@@ -745,6 +850,9 @@ Ref<FFmpegFrame> VideoDecoder::_ensure_frame_pixel_format(Ref<FFmpegFrame> p_fra
 			width, height, (AVPixelFormat)p_frame->get_frame()->format,
 			width, height, p_target_pixel_format,
 			1, nullptr, nullptr, nullptr);
+	if (!sws_context) {
+		return Ref<FFmpegFrame>();
+	}
 
 	Ref<FFmpegFrame> scaler_frame;
 	{
@@ -808,8 +916,7 @@ Ref<DecodedFrame> VideoDecoder::_unwrap_yuv_frame(double p_frame_time, Ref<FFmpe
 			height = Math::ceil(height / 2.0f);
 		}
 
-		const int plane_size = p_frame->get_frame()->linesize[plane_i] * height;
-		temp_frame_storage.resize(plane_size);
+		temp_frame_storage.resize(width * height);
 		uint8_t *unwrapped_frame_ptrw = temp_frame_storage.ptrw();
 		{
 			ZoneNamedN(yuv_image_unwrap_memcopy, "YUV memcpy", true);
@@ -818,7 +925,6 @@ Ref<DecodedFrame> VideoDecoder::_unwrap_yuv_frame(double p_frame_time, Ref<FFmpe
 				unwrapped_frame_ptrw += width;
 			}
 		}
-		temp_frame_storage.resize(width * height);
 		out_frame->set_yuv_image_plane(plane_i, Image::create_from_data(width, height, false, Image::FORMAT_R8, temp_frame_storage));
 	}
 
@@ -898,9 +1004,13 @@ void VideoDecoder::seek(double p_time, bool p_wait) {
 	decoded_audio_frames.clear();
 
 	last_decoded_frame_time.set(p_time);
-	skip_current_outputs.set();
+	{
+		std::lock_guard<std::mutex> lock(idle_mutex);
+		skip_current_outputs.set();
+	}
 	decoded_frames_mutex->unlock();
 	audio_buffer_mutex->unlock();
+	idle_cv.notify_one();
 	if (p_wait) {
 		decoder_commands.push_and_sync(this, &VideoDecoder::_seek_command, p_time);
 	} else {
@@ -916,7 +1026,11 @@ void VideoDecoder::start_decoding() {
 }
 
 void VideoDecoder::request_abort() {
-	thread_abort.set_to(true);
+	{
+		std::lock_guard<std::mutex> lock(idle_mutex);
+		thread_abort.set_to(true);
+	}
+	idle_cv.notify_one();
 }
 
 void VideoDecoder::retire(Ref<VideoDecoder> p_decoder) {
@@ -990,7 +1104,7 @@ int VideoDecoder::get_audio_channel_count() const {
 VideoDecoder::VideoDecoder(Ref<FileAccess> p_file) {
 	video_file = p_file;
 	available_textures_mutex.instantiate();
-	hw_transfer_frames_mutex.instantiate();
+	hw_decoding_allowed = bool(ProjectSettings::get_singleton()->get_setting("video/ffmpeg/hardware_decoding", true));
 	scaler_frames_mutex.instantiate();
 	decoded_frames_mutex.instantiate();
 	audio_buffer_mutex.instantiate();
@@ -1004,7 +1118,7 @@ VideoDecoder::VideoDecoder(Ref<FileAccess> p_file) {
 
 VideoDecoder::~VideoDecoder() {
 	if (thread != nullptr) {
-		thread_abort.set_to(true);
+		request_abort();
 		thread->join();
 		memdelete(thread);
 	}

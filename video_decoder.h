@@ -65,6 +65,8 @@ extern "C" {
 }
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <thread>
 
 String ffmpeg_get_error_message(int p_error_code);
@@ -158,6 +160,12 @@ private:
 	bool input_opened = false;
 	bool has_audio = false;
 	bool hw_decoding_allowed = false;
+	AVPixelFormat hw_pixel_format = AV_PIX_FMT_NONE;
+	bool hw_frame_reported = false;
+	double last_video_output_ms = -1.0;
+	double last_audio_output_ms = -1.0;
+	double discard_video_through_ms = -1.0;
+	double discard_audio_through_ms = -1.0;
 	double video_time_base_in_seconds;
 	double audio_time_base_in_seconds;
 	double duration;
@@ -181,14 +189,14 @@ private:
 	BitField<HardwareVideoDecoder> target_hw_video_decoders = HardwareVideoDecoder::ANY;
 	Ref<core_bind::Mutex> available_textures_mutex;
 	List<Ref<ImageTexture>> available_textures;
-	Ref<core_bind::Mutex> hw_transfer_frames_mutex;
-	List<Ref<FFmpegFrame>> hw_transfer_frames;
 	Ref<core_bind::Mutex> scaler_frames_mutex;
 	List<Ref<FFmpegFrame>> scaler_frames;
 	Ref<core_bind::Mutex> decoded_frames_mutex;
 	Vector<Ref<DecodedFrame>> decoded_frames;
 	std::thread *thread = nullptr;
 	SafeFlag thread_abort;
+	std::mutex idle_mutex;
+	std::condition_variable idle_cv;
 	AVCodec const *forced_video_codec = nullptr;
 
 	bool looping = false;
@@ -197,17 +205,19 @@ private:
 	static int64_t _stream_seek_callback(void *p_opaque, int64_t p_offset, int p_whence);
 	void prepare_decoding();
 	Error recreate_codec_context();
+	int _open_video_codec();
+	static AVPixelFormat _select_hw_format(AVCodecContext *ctx, const AVPixelFormat *formats);
+	int _init_video_codec(const AVCodec *p_decoder, const AVCodecHWConfig *p_hw);
 	static HardwareVideoDecoder from_av_hw_device_type(AVHWDeviceType p_device_type);
 
 	void _seek_command(double p_target_timestamp);
 	static void _thread_func(void *userdata);
 	void _decode_next_frame(AVPacket *p_packet, AVFrame *p_receive_frame);
 	int _send_packet(AVCodecContext *p_codec_context, AVFrame *p_receive_frame, AVPacket *p_packet);
-	void _try_disable_hw_decoding(int p_error_code);
-	void _read_decoded_frames(AVFrame *p_received_frame);
+	bool _try_disable_hw_decoding(int p_error_code);
+	int _read_decoded_frames(AVFrame *p_received_frame);
 	void _read_decoded_audio_frames(AVFrame *p_received_frame);
 
-	void _hw_transfer_frame_return(Ref<FFmpegFrame> p_hw_frame);
 	void _scaler_frame_return(Ref<FFmpegFrame> p_hw_frame);
 
 	Ref<FFmpegFrame> _ensure_frame_pixel_format(Ref<FFmpegFrame> p_frame, AVPixelFormat p_target_pixel_format);

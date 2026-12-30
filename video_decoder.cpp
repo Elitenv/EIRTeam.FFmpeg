@@ -29,6 +29,7 @@
 /**************************************************************************/
 
 #include "video_decoder.h"
+#include "video_hw_device.h"
 
 #include <chrono>
 #include <deque>
@@ -325,10 +326,19 @@ int VideoDecoder::_init_video_codec(const AVCodec *p_decoder, const AVCodecHWCon
 	video_codec_context->thread_type = FF_THREAD_SLICE;
 	video_codec_context->thread_count = p_hw ? 1 : 0;
 	if (p_hw) {
-		// The codec context owns the device reference, including failed opens.
-		result = av_hwdevice_ctx_create(&video_codec_context->hw_device_ctx, p_hw->device_type, nullptr, nullptr, 0);
+		// FFmpeg's D3D11VA context serializes access to the shared immediate
+		// context. Frame pools and codec state remain local to this stream.
+		VideoHWDevice::Acquisition info;
+		const auto start = std::chrono::steady_clock::now();
+		result = VideoHWDevice::acquire(p_hw->device_type, &video_codec_context->hw_device_ctx, info);
 		if (result < 0) {
 			return result;
+		}
+		if (prof_enabled) {
+			const auto elapsed = std::chrono::steady_clock::now() - start;
+			print_line(vformat("[ffmpeg-device] generation=%d prewarmed=%d create_us=%d acquire_us=%d",
+					info.generation, (int)info.prewarmed, info.create_us,
+					std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()));
 		}
 		hw_pixel_format = p_hw->pix_fmt;
 		video_codec_context->opaque = this;

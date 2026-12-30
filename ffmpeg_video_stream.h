@@ -32,6 +32,7 @@
 #define FFMPEG_VIDEO_STREAM_H
 
 #include "video_decoder.h"
+#include "video_hw_device.h"
 
 #ifdef GDEXTENSION
 
@@ -180,7 +181,9 @@ class FFmpegVideoStream : public VideoStream {
 	GDCLASS(FFmpegVideoStream, VideoStream);
 
 protected:
-	static void _bind_methods(){}; // Required by GDExtension, do not remove
+	static void _bind_methods() {
+		ClassDB::bind_static_method("FFmpegVideoStream", D_METHOD("prewarm_hardware_decoder"), &VideoHWDevice::prewarm);
+	}
 	Ref<VideoStreamPlayback> instantiate_playback_internal() {
 		Ref<FileAccess> fa = FileAccess::open(get_file(), FileAccess::READ);
 		if (!fa.is_valid()) {
